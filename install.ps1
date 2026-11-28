@@ -31,6 +31,7 @@ New-Item -ItemType Directory -Force $InstallDir | Out-Null
 Remove-Item -Recurse -Force (Join-Path $InstallDir 'ntfsindex') -ErrorAction SilentlyContinue
 Copy-Item -Recurse (Join-Path $src 'ntfsindex') $InstallDir
 Copy-Item (Join-Path $src 'ntfs_service.py') $InstallDir -Force
+Copy-Item (Join-Path $src 'mcp_server.py') $InstallDir -Force   # the hub PC agent (SYSTEM) runs this copy, never the D:\Dev one
 Get-ChildItem $InstallDir -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
 & icacls $InstallDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX" '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
 

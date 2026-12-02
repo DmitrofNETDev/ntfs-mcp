@@ -24,8 +24,8 @@ I = lambda d, **k: dict(type="integer", description=d, **k)           # noqa: E7
 B = lambda d, **k: dict(type="boolean", description=d, **k)           # noqa: E731
 A = lambda d, item=None, **k: dict(type="array", items=item or {"type": "string"}, description=d, **k)  # noqa: E731
 
-SERVICE_DOWN = ("The file index is not reachable (%s). Run `python mcp_server.py --doctor` in the ntfs-mcp folder "
-                "for a diagnosis, or reinstall with install.ps1. File tools (read, write, list_dir, grep on folders...) "
+SERVICE_DOWN = ("The file index is not reachable (%s). Run `ntfs-mcp --doctor` (or `python mcp_server.py --doctor` "
+                "in the ntfs-mcp folder) for a diagnosis, or reinstall with install.ps1. File tools (read, write, list_dir, grep on folders...) "
                 "still work without the index.")
 
 

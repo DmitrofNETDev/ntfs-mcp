@@ -9,7 +9,11 @@ files, compare, zip and more.
 
 Everything runs on your PC. Nothing is uploaded anywhere, and there are no accounts, keys or telemetry.
 
-## Install (one command)
+## Install
+
+Pick one. All of them give Claude the same tools and need no admin rights.
+
+### Easiest: one PowerShell command (also installs Python if needed)
 
 Open PowerShell (Start menu, type "PowerShell", press Enter) and paste:
 
@@ -25,9 +29,63 @@ The installer:
 2. asks if you want the optional system service (needs admin rights once, see below). Answer `n` or have no
    admin rights and it still works;
 3. connects ntfs-mcp to Claude Code, and to Claude Desktop if you have it;
-4. checks that everything works and tells you if something does not.
+4. starts the background indexer now and at every sign-in;
+5. checks that everything works and tells you if something does not.
 
 Already downloaded the code? Run `powershell -ExecutionPolicy Bypass -File install.ps1` in its folder.
+
+### Claude Code plugin
+
+Needs Python 3.9 or newer (`winget install Python.Python.3.13` if you have none). In a terminal:
+
+```powershell
+claude plugin install ntfs --marketplace DmitrofNETDev/ntfs-mcp
+```
+
+or inside Claude Code: `/plugin install ntfs --marketplace DmitrofNETDev/ntfs-mcp`. Restart Claude Code. The
+plugin also adds a skill that teaches Claude the search syntax and the safe way to make bulk changes. Updates
+come with `claude plugin update ntfs@ntfs-mcp`.
+
+### With uv
+
+If you use [uv](https://docs.astral.sh/uv/) (and git):
+
+```powershell
+claude mcp add --scope user ntfs -- uvx --from git+https://github.com/DmitrofNETDev/ntfs-mcp@v1.2.0 ntfs-mcp
+```
+
+Or install it as a lasting command with `uv tool install git+https://github.com/DmitrofNETDev/ntfs-mcp`,
+then `ntfs-mcp --install`. `pip install` from the same address works too.
+
+### By hand
+
+Download the code (green Code button, Download ZIP), unzip it anywhere, and register it:
+
+```powershell
+claude mcp add --scope user ntfs -- python -I -B "C:\path\to\ntfs-mcp\mcp_server.py"
+```
+
+Use the full path of `python.exe` if `python` does not start Python on your PC.
+
+### What each route sets up
+
+| | PowerShell installer | Plugin | uvx | By hand |
+|---|---|---|---|---|
+| Registers the MCP server with Claude Code | yes | yes | yes | yes |
+| Also Claude Desktop | yes | no | no | no |
+| Background indexer | at every sign-in | started on first use | started on first use | started on first use |
+| System service (all files, admin) | asks | no | no | no |
+| Remove with | `uninstall.ps1` | `claude plugin uninstall ntfs@ntfs-mcp` | `claude mcp remove ntfs -s user` | `claude mcp remove ntfs -s user` |
+
+Starting the MCP server never asks questions or needs admin rights: it uses the best index it can find and starts
+the per-user indexer by itself when there is none. Making the indexer start at sign-in (`ntfs-mcp --install`)
+and installing the system service (`install-service.ps1`, as administrator) are separate, explicit steps.
+
+### Read-only mode
+
+Add `--read-only` after `mcp_server.py` or `ntfs-mcp` in the registration, or set the environment variable
+`NTFS_MCP_READ_ONLY=1`, and Claude only gets the 13 tools that never change files (search, sizes, recent
+changes, duplicates, stat, list, read, grep, hash, compare, locks, disk info, index status).
 
 ## Two ways to run, picked for you
 
@@ -82,12 +140,19 @@ voidtools). You normally just ask Claude in plain words, but you can type querie
 
 ## Uninstall
 
+Installed with the PowerShell command:
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\ntfs-mcp\uninstall.ps1"
 ```
 
 It removes the Claude registrations, the background indexer and its data, and (with one admin prompt) the
 system service. Use the `uninstall.ps1` in your own folder if you installed from a copy of the code.
+
+Installed as a plugin, with uvx or by hand: remove it as shown in the table above. A background indexer that
+was started on first use keeps running until you sign out; its saved index is in `%LOCALAPPDATA%\ntfs-mcp`
+and can be deleted. If you also installed the system service, remove it with `uninstall.ps1 -ServiceOnly` as
+administrator.
 
 ## Troubleshooting
 
@@ -96,6 +161,8 @@ Run the doctor. It explains what works and what does not, in plain words:
 ```powershell
 python "$env:LOCALAPPDATA\Programs\ntfs-mcp\mcp_server.py" --doctor
 ```
+
+(`ntfs-mcp --doctor` after a uv or pip install, `python mcp_server.py --doctor` in any copy of the code.)
 
 - Claude does not show the ntfs tools: restart Claude Code. Check with `claude mcp list`.
 - Results look out of date: ask Claude for `index_status`; a drive with an error is rebuilt with `reindex`.

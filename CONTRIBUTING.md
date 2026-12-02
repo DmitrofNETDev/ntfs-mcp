@@ -34,8 +34,13 @@ as administrator and check `index_status`.
 
 ## Layout
 
-- `mcp_server.py`: stdio MCP server and the `--install`/`--doctor` command line.
-- `ntfs_service.py`: entry point of the indexer (service, per-user or console).
+- `ntfsindex/server.py`: stdio MCP server and the `--install`/`--doctor` command line (`ntfs-mcp` command);
+  `mcp_server.py` runs it from a copy of the code.
+- `ntfsindex/indexer.py` and `ntfs_service.py`: entry points of the indexer (service, per-user or console).
+- `.claude-plugin/`, `bin/ntfs-mcp.cmd`, `skills/`: the Claude Code plugin and its marketplace entry. Check them
+  with `claude plugin validate .`. Keep the version in `plugin.json`, `marketplace.json` and
+  `ntfsindex/__init__.py` the same.
+- `pyproject.toml`: the Python package (no dependencies).
 - `ntfsindex/`: `mft.py` and `usn.py` (NTFS reading), `index.py` (in-RAM index), `query.py` (search syntax),
   `service.py` (indexer engine), `pipe.py` and `client.py` (named pipe and fallback chain), `tools.py` and
   `fileops.py` (MCP tools), `setup.py` (registration), `winapi.py` (ctypes).

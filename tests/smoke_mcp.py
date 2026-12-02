@@ -10,7 +10,9 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PIPE = sys.argv[1] if len(sys.argv) > 1 else "ntfs-mcp"
 ROOT = sys.argv[2] if len(sys.argv) > 2 else HERE
 
-env = dict(os.environ, NTFS_MCP_PIPE=PIPE)
+env = dict(os.environ)
+if PIPE != "auto":                  # auto: the real discovery (system service, per-user indexer, in-process)
+    env["NTFS_MCP_PIPE"] = PIPE
 proc = subprocess.Popen([sys.executable, "-I", "-B", os.path.join(HERE, "mcp_server.py")], stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, env=env)
 nid = [0]
@@ -45,10 +47,25 @@ def call(tool, **args):
         return text
 
 
+def check(what, cond):
+    print("%-4s %s" % ("ok" if cond else "ERR", what))
+    if not cond:
+        fails.append(("check", what))
+
+
 init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}})
 assert init["result"]["serverInfo"]["name"] == "ntfs"
 tools = rpc("tools/list")["result"]["tools"]
 print("tools:", len(tools))
+# protocol robustness: junk must not kill the server
+proc.stdin.write(b'not json\n[1, "x"]\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+proc.stdin.flush()
+for _ in range(2):
+    json.loads(proc.stdout.readline())
+check("server survives malformed input", rpc("ping").get("result") == {})
+check("unknown method -> error", "error" in rpc("no/such"))
+r = rpc("tools/call", {"name": "find", "arguments": "oops"})["result"]
+check("non-object arguments -> tool error", r["isError"])
 
 call("index_status")
 r = call("find", query="*.py", scope=ROOT, limit=5)
@@ -73,6 +90,22 @@ call("make_dir", paths=[os.path.join(work, "sub", "deep")])
 call("copy", sources=[a], dest=os.path.join(work, "sub") + "\\")
 call("copy", sources=[a], dest=os.path.join(work, "sub"), overwrite="rename")
 call("move", sources=[os.path.join(work, "sub", "a (1).txt")], dest=os.path.join(work, "b.txt"))
+# regressions fixed in 1.1.0
+call("copy", sources=[a], dest=os.path.join(work, "newdir") + "\\")
+check("copy to 'missing\\' creates a folder", os.path.isfile(os.path.join(work, "newdir", "a.txt")))
+call("move", sources=[os.path.join(work, "newdir", "a.txt")], dest=os.path.join(work, "newdir", "A.TXT"))
+check("case-only rename", "A.TXT" in os.listdir(os.path.join(work, "newdir")))
+r = call("copy", sources=[os.path.join(work, "newdir")], dest=os.path.join(work, "newdir", "inner"))
+check("copy folder into itself refused", r and "error" in r["results"][0])
+u16 = os.path.join(work, "u16.txt")
+call("write_file", path=u16, content="hi", encoding="utf-16")
+check("utf-16 gets a BOM", open(u16, "rb").read()[:2] == b"\xff\xfe")
+call("make_dir", paths=[os.path.join(work, "bm", "inner")])
+call("write_file", path=os.path.join(work, "bm", "inner", "f.txt"), content="x")
+r = call("batch", action="move", paths=[os.path.join(work, "bm"), os.path.join(work, "bm", "inner", "f.txt")],
+         dest=os.path.join(work, "bm-dest"), dry_run=False)
+check("batch: folder + its own child moves once, into a new folder",
+      r and r["count"] == 1 and os.path.isfile(os.path.join(work, "bm-dest", "bm", "inner", "f.txt")))
 call("list_dir", path=work, depth=3)
 call("list_dir", path=work, depth=3, format="tree")
 call("stat", paths=[a, work], owner=True)

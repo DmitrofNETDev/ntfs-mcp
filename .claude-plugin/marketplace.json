@@ -12,7 +12,7 @@
       "name": "ntfs",
       "source": "./",
       "description": "Instant search of every file on your Windows drives, plus safe file tools. Local only, no admin rights needed.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "category": "productivity"
     }
   ]

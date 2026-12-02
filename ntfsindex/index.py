@@ -34,7 +34,8 @@ class VolumeIndex:
     def __init__(self, letter, kind, data, prefix=None):
         self.letter = letter.upper()
         self.kind = kind                      # mft | enum | user | scan | snapshot
-        self.backend = data.get("backend") or kind
+        # snapshots from 1.0.x carry no backend: they were all made by the service's MFT reader
+        self.backend = data.get("backend") or ("mft" if kind == "snapshot" else kind)
         self.note = None
         self.prefix = prefix or (self.letter + ":\\")
         self.names = data["names"]

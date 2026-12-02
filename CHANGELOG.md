@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## 1.2.1 (2026-12-03)
+
+Fixed
+- Upgrading the system service from 1.0.x threw away its saved index and rescanned every drive, because 1.0.x
+  snapshots carry no backend name. They are now read as MFT snapshots and catch up from the journal.
+
 ## 1.2.0 (2026-12-03): more ways to install
 
 New

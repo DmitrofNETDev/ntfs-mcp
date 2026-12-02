@@ -1,0 +1,19 @@
+{
+  "name": "ntfs-mcp",
+  "owner": {
+    "name": "DmitrofNETDev",
+    "url": "https://github.com/DmitrofNETDev"
+  },
+  "metadata": {
+    "description": "ntfs-mcp: instant file search and file tools for Claude on Windows"
+  },
+  "plugins": [
+    {
+      "name": "ntfs",
+      "source": "./",
+      "description": "Instant search of every file on your Windows drives, plus safe file tools. Local only, no admin rights needed.",
+      "version": "1.2.0",
+      "category": "productivity"
+    }
+  ]
+}

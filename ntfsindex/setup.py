@@ -1,4 +1,4 @@
-"""Setup helpers behind `python mcp_server.py --install / --uninstall / --doctor` (standard library only).
+"""Setup helpers behind `ntfs-mcp --install / --uninstall / --doctor` (standard library only).
 
 - registers the MCP server with Claude Code (the `claude` CLI when present, else ~/.claude.json) and, when it is
   installed, Claude Desktop;
@@ -29,8 +29,25 @@ def python_exe():
     return exe
 
 
-def server_entry():
-    return {"type": "stdio", "command": python_exe(), "args": ["-I", "-B", SERVER], "env": {}}
+def from_checkout():
+    """True when running from a copy of the code (mcp_server.py next to the package), not a pip/uv install."""
+    return os.path.exists(SERVER)
+
+
+def ephemeral_env():
+    """True inside a throwaway uvx environment, whose path must not be written into configs."""
+    p = sys.prefix.lower().replace("/", "\\")
+    return "\\uv\\cache\\" in p or "\\archive-v0\\" in p
+
+
+def server_entry(read_only=False):
+    if from_checkout():
+        args = ["-I", "-B", SERVER]
+    else:
+        args = ["-I", "-B", "-m", "ntfsindex.server"]
+    if read_only:
+        args.append("--read-only")
+    return {"type": "stdio", "command": python_exe(), "args": args, "env": {}}
 
 
 def say(msg=""):
@@ -92,8 +109,8 @@ def _run(cmd, timeout=60):
         return -1, str(e)
 
 
-def register_claude_code():
-    entry = server_entry()
+def register_claude_code(read_only=False):
+    entry = server_entry(read_only)
     cli = _claude_cli()
     if cli:
         _run([cli, "mcp", "remove", NAME, "--scope", "user"])
@@ -108,9 +125,9 @@ def register_claude_code():
     return "Claude Code: registered in %s" % claude_code_json()
 
 
-def register_claude_desktop():
+def register_claude_desktop(read_only=False):
     done = []
-    entry = {k: v for k, v in server_entry().items() if k in ("command", "args")}
+    entry = {k: v for k, v in server_entry(read_only).items() if k in ("command", "args")}
     for path in claude_desktop_configs():
         def put(d):
             d.setdefault("mcpServers", {})[NAME] = entry
@@ -193,8 +210,14 @@ def service_state():
 
 
 # ---- commands ------------------------------------------------------------------------------------
-def install(desktop=True, autostart=True):
+def install(desktop=True, autostart=True, read_only=False):
     say("ntfs-mcp %s: setting up for this Windows account" % VERSION)
+    if ephemeral_env():
+        say("This copy runs from a temporary uvx environment, so it cannot be registered or started at sign-in.")
+        say("Use one of these instead:")
+        say("  claude mcp add --scope user ntfs -- uvx --from git+https://github.com/DmitrofNETDev/ntfs-mcp ntfs-mcp")
+        say("  uv tool install git+https://github.com/DmitrofNETDev/ntfs-mcp   then   ntfs-mcp --install")
+        return 1
     svc = service_state()
     if svc == "running":
         say("- system service %s is running: every file on every NTFS drive is indexed" % SERVICE_NAME)
@@ -210,9 +233,9 @@ def install(desktop=True, autostart=True):
         from .client import start_user_indexer
         err = start_user_indexer()
         say("- indexer started in the background" if err is None else "- could not start the indexer now: %s" % err)
-    say("- " + register_claude_code())
+    say("- " + register_claude_code(read_only))
     if desktop:
-        for line in register_claude_desktop():
+        for line in register_claude_desktop(read_only):
             say("- " + line)
     say("")
     say("Done. Restart Claude Code (or open a new session) and ask it to find a file.")
@@ -254,7 +277,7 @@ def doctor():
         if st.get("backend"):
             say("              backend %s: %s" % (st.get("backend"), st.get("scope")))
         if st.get("version") and st.get("version") != VERSION:
-            say("  note        the index runs version %s, this copy is %s: rerun install.ps1 to update it"
+            say("  note        the index runs version %s, this copy is %s: rerun install.ps1 (or install-service.ps1) to update it"
                 % (st.get("version"), VERSION))
         for v in st.get("volumes", []):
             line = "              %-4s %-10s %s" % (v.get("volume"), v.get("entries", ""), v.get("state"))

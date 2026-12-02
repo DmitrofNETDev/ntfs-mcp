@@ -20,6 +20,21 @@ jobs:
         run: python -I -B -m unittest discover -s tests -v
       - name: MCP server answers
         run: python -I -B mcp_server.py --version
+      - name: Wheel builds, installs and runs
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip wheel . --no-deps -w dist
+          python -m pip install (Get-ChildItem dist\*.whl).FullName
+          Push-Location $env:RUNNER_TEMP
+          ntfs-mcp --version
+          python -I -B -m ntfsindex.indexer --help
+          Pop-Location
+      - name: Plugin manifests are valid JSON
+        shell: pwsh
+        run: |
+          Get-Content .claude-plugin\plugin.json -Raw | ConvertFrom-Json | Out-Null
+          Get-Content .claude-plugin\marketplace.json -Raw | ConvertFrom-Json | Out-Null
       - name: PowerShell scripts parse
         shell: pwsh
         run: |

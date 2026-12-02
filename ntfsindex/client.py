@@ -157,7 +157,10 @@ def pythonw():
 
 
 def user_indexer_command():
-    return [pythonw(), "-I", "-B", os.path.join(HERE, "ntfs_service.py"), "--user"]
+    script = os.path.join(HERE, "ntfs_service.py")
+    if os.path.exists(script):                                  # a copy of the code
+        return [pythonw(), "-I", "-B", script, "--user"]
+    return [pythonw(), "-I", "-B", "-m", "ntfsindex.indexer", "--user"]   # installed package (pip / uv / uvx)
 
 
 def start_user_indexer():

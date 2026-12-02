@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ntfs-mcp"
+dynamic = ["version"]
+description = "Instant file search and safe file tools for Claude on Windows (NTFS index kept live by the USN journal)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "DmitrofNETDev" }]
+keywords = ["mcp", "claude", "ntfs", "windows", "file-search", "usn-journal"]
+classifiers = [
+    "Environment :: Win32 (MS Windows)",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: System :: Filesystems",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/DmitrofNETDev/ntfs-mcp"
+Issues = "https://github.com/DmitrofNETDev/ntfs-mcp/issues"
+Changelog = "https://github.com/DmitrofNETDev/ntfs-mcp/blob/main/CHANGELOG.md"
+
+[project.scripts]
+ntfs-mcp = "ntfsindex.server:console_main"
+ntfs-mcp-indexer = "ntfsindex.indexer:console_main"
+
+[tool.setuptools]
+packages = ["ntfsindex"]
+
+[tool.setuptools.dynamic]
+version = { attr = "ntfsindex.VERSION" }

@@ -1,0 +1,19 @@
+{
+  "name": "ntfs",
+  "version": "1.2.0",
+  "description": "Instant search of every file on your Windows drives, plus safe file tools (Recycle Bin deletes, dry-run bulk changes). Local only, no admin rights needed.",
+  "author": {
+    "name": "DmitrofNETDev",
+    "url": "https://github.com/DmitrofNETDev"
+  },
+  "homepage": "https://github.com/DmitrofNETDev/ntfs-mcp",
+  "repository": "https://github.com/DmitrofNETDev/ntfs-mcp",
+  "license": "MIT",
+  "keywords": ["windows", "ntfs", "file-search", "files", "mcp"],
+  "mcpServers": {
+    "ntfs": {
+      "command": "cmd",
+      "args": ["/c", "${CLAUDE_PLUGIN_ROOT}\\bin\\ntfs-mcp.cmd"]
+    }
+  }
+}

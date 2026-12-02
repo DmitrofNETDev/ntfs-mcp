@@ -2,11 +2,10 @@
 import os
 import re
 
-from . import DEFAULT_PIPE
 from . import fileops as F
-from .pipe import ServiceUnavailable, request
+from .client import Client, Unavailable
 
-PIPE = os.environ.get("NTFS_MCP_PIPE", DEFAULT_PIPE)
+CLIENT = Client()
 TOOLS = {}
 
 
@@ -25,15 +24,27 @@ I = lambda d, **k: dict(type="integer", description=d, **k)           # noqa: E7
 B = lambda d, **k: dict(type="boolean", description=d, **k)           # noqa: E731
 A = lambda d, item=None, **k: dict(type="array", items=item or {"type": "string"}, description=d, **k)  # noqa: E731
 
-SERVICE_DOWN = ("The NTFS index service is not reachable (%s). Start it with `Start-Service NtfsMcpIndex` "
-                "(elevated), or install it with install.ps1 in the ntfs-mcp folder.")
+SERVICE_DOWN = ("The file index is not reachable (%s). Run `python mcp_server.py --doctor` in the ntfs-mcp folder "
+                "for a diagnosis, or reinstall with install.ps1. File tools (read, write, list_dir, grep on folders...) "
+                "still work without the index.")
 
 
-def svc(op, **args):
+def _building_message(r):
+    st = (r.get("status") or {}).get("volumes") or []
+    parts = ["%s %s" % (x.get("volume"), x.get("state")) for x in st]
+    return ("The file index is still being built for the first time (%s). This takes from a few seconds to a few "
+            "minutes once; later starts load a snapshot instantly. Try again shortly, or use list_dir/grep with a "
+            "folder meanwhile." % ("; ".join(parts) or "starting"))
+
+
+def svc(op, _wait=True, **args):
+    payload = dict(op=op, **{k: v for k, v in args.items() if v is not None})
     try:
-        r = request(PIPE, dict(op=op, **{k: v for k, v in args.items() if v is not None}))
-    except ServiceUnavailable as e:
+        r = CLIENT.call(payload, wait=_wait)
+    except Unavailable as e:
         raise F.ToolError(SERVICE_DOWN % e)
+    if isinstance(r, dict) and r.get("building"):
+        raise F.ToolError(_building_message(r))
     if isinstance(r, dict) and r.get("error"):
         raise F.ToolError(r["error"])
     return r
@@ -43,18 +54,36 @@ def _q(s):
     return '"%s"' % s.replace('"', "") if re.search(r'[\s|()!]', s) else s
 
 
+def _list(v):
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [x for x in re.split(r"[;,\s]+", v) if x]
+    return [str(x) for x in v]
+
+
+def _int(v, default):
+    if v is None or v == "":
+        return default
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise F.ToolError("expected a whole number, got %r" % (v,))
+
+
 def build_query(a):
     parts = [a.get("query") or ""]
     if a.get("scope"):
         parts.append('infolder:"%s"' % F.P(a["scope"]))
     if a.get("type") in ("file", "folder"):
         parts.append(a["type"] + ":")
-    if a.get("ext"):
-        parts.append("ext:" + ";".join(x.lstrip(".") for x in a["ext"]))
+    exts = _list(a.get("ext"))
+    if exts:
+        parts.append("ext:" + ";".join(x.lstrip(".") for x in exts))
     if a.get("min_size") is not None:
-        parts.append("size:>=%d" % int(a["min_size"]))
+        parts.append("size:>=%d" % _int(a["min_size"], 0))
     if a.get("max_size") is not None:
-        parts.append("size:<=%d" % int(a["max_size"]))
+        parts.append("size:<=%d" % _int(a["max_size"], 0))
     if a.get("modified_after"):
         parts.append("dm:>=" + _q(str(a["modified_after"])))
     if a.get("modified_before"):
@@ -83,7 +112,7 @@ def select_files(paths=None, query=None, include=None, exclude=None, skip_dirs=T
         try:
             # Big trees come from the index (instant); small ones are walked so files written in the
             # last second (before the journal poll) are not missed.
-            if svc("folder_sizes", path=p, depth=1, limit=0)["files"] > 20000:
+            if svc("folder_sizes", _wait=False, path=p, depth=1, limit=0)["files"] > 20000:
                 q = 'infolder:"%s" file:' % p
                 if include:
                     q += " " + "|".join(_q(g) for g in include)
@@ -134,15 +163,25 @@ QUERY_HELP = (
       read_only=True)
 def t_find(a):
     q = build_query(a)
-    return svc("search", query=q, sort={"modified": "dm", "created": "dc"}.get(a.get("sort"), a.get("sort", "name")),
-               desc=a.get("descending", False), offset=a.get("offset", 0),
-               limit=min(int(a.get("limit", 100)), 10000), fields=a.get("fields"), drive=a.get("drive")) | {"query": q}
+    return svc("search", query=q, sort={"modified": "dm", "created": "dc"}.get(a.get("sort"), a.get("sort") or "name"),
+               desc=bool(a.get("descending", False)), offset=max(0, _int(a.get("offset"), 0)),
+               limit=max(0, min(_int(a.get("limit"), 100), 10000)), fields=_list(a.get("fields")) or None,
+               drive=a.get("drive")) | {"query": q}
 
 
-@tool("index_status", "Health of the NTFS index service: volumes, entry counts, backend (mft/enum), journal position, "
-      "memory use, events buffered. Call it if find errors or results look stale.", {}, read_only=True)
+@tool("index_status", "Health of the file index: how it is reached (system service / per-user indexer / in-process), "
+      "volumes, entry counts, backend (mft = every file, user = files this account can list), journal position, "
+      "memory use. Call it if find errors or results look stale.", {}, read_only=True)
 def t_status(a):
-    return svc("status")
+    try:
+        r = CLIENT.call({"op": "status"}, wait=False)
+    except Unavailable as e:
+        raise F.ToolError(SERVICE_DOWN % e)
+    if isinstance(r, dict):
+        r["connection"] = CLIENT.describe()
+        if CLIENT.notes:
+            r["notes"] = CLIENT.notes[-5:]
+    return r
 
 
 @tool("recent_changes",
@@ -155,6 +194,8 @@ def t_status(a):
        "contains": S("Only paths containing this text (case-insensitive)"), "drive": S("Drive letter"),
        "limit": I("Max events (default 200)")}, read_only=True)
 def t_recent(a):
+    if "actions" in a:
+        a["actions"] = _list(a["actions"])
     return svc("recent", **a)
 
 
@@ -223,7 +264,7 @@ def t_reindex(a):
       {"paths": A("Absolute paths"), "owner": B("Include owner (slower)"),
        "folder_size": B("For folders: recursive bytes/files from the index")}, required=["paths"], read_only=True)
 def t_stat(a):
-    fs = (lambda p: svc("folder_sizes", path=p, depth=1, limit=0)) if a.get("folder_size") else None
+    fs = (lambda p: svc("folder_sizes", _wait=False, path=p, depth=1, limit=0)) if a.get("folder_size") else None
     return F.stat(a["paths"], owner=a.get("owner", False), folder_size=fs)
 
 
@@ -314,13 +355,28 @@ def t_delete(a):
        "overwrite": CONFLICT, "limit": I("Max items from the query (default 5000)"), "dry_run": B("Default true")},
       required=["action"], destructive=True)
 def t_batch(a):
-    dry = a.get("dry_run", True)
-    items = list(a.get("paths") or [])
+    dry = a.get("dry_run", True) is not False
+    items = [F.P(p) for p in _list(a.get("paths"))]
     if a.get("query"):
-        r = svc("search", query=a["query"], limit=int(a.get("limit", 5000)), fields=["path"], sort="path")
+        r = svc("search", query=a["query"], limit=_int(a.get("limit"), 5000), fields=["path"], sort="path")
         items += [x["path"].rstrip("\\") for x in r["results"]]
         if r["total"] > len(r["results"]):
-            return {"error": "query matches %d items, more than limit %d; narrow it or raise limit" % (r["total"], len(r["results"]))}
+            raise F.ToolError("query matches %d items, more than limit %d; narrow it or raise limit"
+                              % (r["total"], len(r["results"])))
+    items = list(dict.fromkeys(items))
+    if a["action"] in ("move", "copy", "delete"):
+        # a folder and something inside it: acting on the folder covers both
+        keys = {F._norm(p) for p in items}
+
+        def covered(p):
+            d = os.path.dirname(F._norm(p))
+            while d and d not in keys:
+                up = os.path.dirname(d)
+                if up == d:
+                    return False
+                d = up
+            return bool(d)
+        items = [p for p in items if not covered(p)]
     if not items:
         return {"count": 0, "message": "nothing selected"}
     act = a["action"]
@@ -332,7 +388,7 @@ def t_batch(a):
     if act in ("move", "copy"):
         if not a.get("dest"):
             raise F.ToolError("dest required")
-        dest = F.P(a["dest"]) + "\\"
+        dest = F.P(a["dest"]) + "\\"            # always INTO this folder, even for one item
         if act == "move":
             r = F.move(items, dest, a.get("overwrite", "error"), dry)
         else:

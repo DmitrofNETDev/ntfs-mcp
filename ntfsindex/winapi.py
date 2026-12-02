@@ -24,7 +24,9 @@ FSCTL_CREATE_USN_JOURNAL = 0x000900E7
 FSCTL_READ_USN_JOURNAL = 0x000900BB
 FSCTL_ENUM_USN_DATA = 0x000900B3
 
+ERROR_ACCESS_DENIED = 5
 ERROR_HANDLE_EOF = 38
+ERROR_INVALID_PARAMETER = 87
 ERROR_MORE_DATA = 234
 ERROR_BROKEN_PIPE = 109
 ERROR_PIPE_CONNECTED = 535
@@ -181,3 +183,173 @@ def working_set():
     if GetProcessMemoryInfo(GetCurrentProcess(), ctypes.byref(c), c.cb):
         return c.WorkingSetSize
     return None
+
+
+# ---- no-admin access -------------------------------------------------------------------------------
+# A normal user cannot open the raw volume, but can list folders with their file IDs
+# (FileIdBothDirectoryInfo) and, on Windows 10 1709+, read the USN journal through a handle to any
+# folder (FSCTL_READ_UNPRIVILEGED_USN_JOURNAL; records come without names).
+FSCTL_READ_UNPRIVILEGED_USN_JOURNAL = 0x000903AB
+FILE_LIST_DIRECTORY = 0x1
+FileNameInfo = 2
+FileIdBothDirectoryInfo = 10
+FileIdBothDirectoryRestartInfo = 11
+ERROR_NO_MORE_FILES = 18
+ERROR_ALREADY_EXISTS = 183
+_DIRINFO = struct.Struct("<IIqqqqqqIIIB")          # FILE_ID_BOTH_DIR_INFO up to ShortNameLength
+
+
+def open_dir_list(path):
+    return _check_handle(CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_ALL, None, OPEN_EXISTING,
+                                     FILE_FLAG_BACKUP_SEMANTICS, None))
+
+
+def list_dir_ids(h, buf):
+    """Entries of an open folder: [(name, file_id, attributes, size, ctime, mtime)] (no . and ..)."""
+    out = []
+    cls = FileIdBothDirectoryRestartInfo
+    unpack = _DIRINFO.unpack_from
+    while True:
+        if not GetFileInformationByHandleEx(h, cls, buf, len(buf)):
+            e = ctypes.get_last_error()
+            if e in (ERROR_NO_MORE_FILES, ERROR_HANDLE_EOF):
+                return out
+            raise ctypes.WinError(e)
+        cls = FileIdBothDirectoryInfo
+        raw = buf.raw
+        off = 0
+        while True:
+            nxt, _idx, ct, _at, mt, _cht, eof, _alloc, fa, nlen, _ea, _sl = unpack(raw, off)
+            fid = int.from_bytes(raw[off + 96:off + 104], "little")
+            name = raw[off + 104:off + 104 + nlen].decode("utf-16-le", "surrogatepass")
+            if name != "." and name != "..":
+                out.append((name, fid, fa, eof, ct, mt))
+            if not nxt:
+                break
+            off += nxt
+
+
+def name_by_id(hint, frn):
+    """Volume-relative path (\\dir\\name) of a file by its file reference number, or None (gone / no access)."""
+    if frn >= 1 << 63:
+        frn -= 1 << 64
+    d = FILE_ID_DESCRIPTOR(24, 0, frn, 0)
+    h = OpenFileById(hint, ctypes.byref(d), 0, FILE_SHARE_ALL, None, FILE_FLAG_BACKUP_SEMANTICS)
+    if h is None or h == INVALID_HANDLE_VALUE:
+        return None
+    try:
+        b = ctypes.create_string_buffer(4 + 65536)
+        if not GetFileInformationByHandleEx(h, FileNameInfo, b, len(b)):
+            return None
+        n = struct.unpack_from("<I", b.raw)[0]
+        return b.raw[4:4 + n].decode("utf-16-le", "surrogatepass")
+    finally:
+        CloseHandle(h)
+
+
+# ---- elevation, single instance, pipe ownership ----------------------------------------------------
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+IsUserAnAdmin = _fn(shell32, "IsUserAnAdmin", wt.BOOL)
+CreateMutexW = _fn(k32, "CreateMutexW", HANDLE, LPVOID, wt.BOOL, wt.LPCWSTR)
+OpenProcess = _fn(k32, "OpenProcess", HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
+GetNamedPipeServerProcessId = _fn(k32, "GetNamedPipeServerProcessId", wt.BOOL, HANDLE, PDWORD)
+OpenProcessToken = _fn(adv, "OpenProcessToken", wt.BOOL, HANDLE, wt.DWORD, ctypes.POINTER(HANDLE))
+GetTokenInformation = _fn(adv, "GetTokenInformation", wt.BOOL, HANDLE, ctypes.c_int, LPVOID, wt.DWORD, PDWORD)
+ConvertSidToStringSidW = _fn(adv, "ConvertSidToStringSidW", wt.BOOL, LPVOID, ctypes.POINTER(wt.LPWSTR))
+LocalFree = _fn(k32, "LocalFree", LPVOID, LPVOID)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x8
+TokenUser = 1
+
+
+def is_admin():
+    try:
+        return bool(IsUserAnAdmin())
+    except Exception:                    # noqa: BLE001
+        return False
+
+
+def single_instance(name):
+    """Named mutex; returns the handle (keep it alive) or None if another process holds it."""
+    h = CreateMutexW(None, False, name)
+    e = ctypes.get_last_error()
+    if not h:
+        return None
+    if e == ERROR_ALREADY_EXISTS:
+        CloseHandle(h)
+        return None
+    return h
+
+
+def _token_sid(htoken):
+    n = wt.DWORD(0)
+    GetTokenInformation(htoken, TokenUser, None, 0, ctypes.byref(n))
+    if not n.value:
+        return None
+    b = ctypes.create_string_buffer(n.value)
+    if not GetTokenInformation(htoken, TokenUser, b, n.value, ctypes.byref(n)):
+        return None
+    psid = ctypes.c_void_p.from_buffer(b).value
+    s = wt.LPWSTR()
+    if not ConvertSidToStringSidW(psid, ctypes.byref(s)):
+        return None
+    try:
+        return s.value
+    finally:
+        LocalFree(s)
+
+
+def process_sid(pid=None):
+    """String SID of the account a process runs as (default: this process), or None if not allowed to look."""
+    if pid is None:
+        hp, own = GetCurrentProcess(), False
+    else:
+        hp, own = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid), True
+        if not hp:
+            return None
+    try:
+        ht = HANDLE()
+        if not OpenProcessToken(hp, TOKEN_QUERY, ctypes.byref(ht)):
+            return None
+        try:
+            return _token_sid(ht)
+        finally:
+            CloseHandle(ht)
+    finally:
+        if own:
+            CloseHandle(hp)
+
+
+OpenSCManagerW = _fn(adv, "OpenSCManagerW", HANDLE, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD)
+OpenServiceW = _fn(adv, "OpenServiceW", HANDLE, HANDLE, wt.LPCWSTR, wt.DWORD)
+QueryServiceStatusEx = _fn(adv, "QueryServiceStatusEx", wt.BOOL, HANDLE, ctypes.c_int, LPVOID, wt.DWORD, PDWORD)
+CloseServiceHandle = _fn(adv, "CloseServiceHandle", wt.BOOL, HANDLE)
+
+
+def service_pid(name):
+    """Process id of a running Windows service (any user may ask), or None."""
+    scm = OpenSCManagerW(None, None, 0x1)                # SC_MANAGER_CONNECT
+    if not scm:
+        return None
+    try:
+        h = OpenServiceW(scm, name, 0x4)                 # SERVICE_QUERY_STATUS
+        if not h:
+            return None
+        try:
+            b = ctypes.create_string_buffer(36)
+            n = wt.DWORD(0)
+            if not QueryServiceStatusEx(h, 0, b, 36, ctypes.byref(n)):
+                return None
+            state, pid = struct.unpack_from("<I", b.raw, 4)[0], struct.unpack_from("<I", b.raw, 28)[0]
+            return pid if state == 4 and pid else None   # SERVICE_RUNNING
+        finally:
+            CloseServiceHandle(h)
+    finally:
+        CloseServiceHandle(scm)
+
+
+def pipe_server_pid(h):
+    pid = wt.DWORD(0)
+    if not GetNamedPipeServerProcessId(h, ctypes.byref(pid)):
+        return None
+    return pid.value

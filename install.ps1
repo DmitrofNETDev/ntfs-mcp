@@ -1,62 +1,174 @@
-#Requires -RunAsAdministrator
 <#
-Installs the NtfsMcpIndex Windows service (LocalSystem, automatic start).
+ntfs-mcp installer: instant file search and file tools for Claude on Windows.
 
-The service code is copied to "C:\Program Files\ntfs-mcp" (writable by admins only), because code
-that runs as SYSTEM must never live in a user-writable folder. Data (config, snapshots, log) goes
-to C:\ProgramData\ntfs-mcp, locked to SYSTEM + Administrators with read access for the user.
-The query pipe \\.\pipe\ntfs-mcp only admits SYSTEM, Administrators and that one user.
+One command (PowerShell, no admin needed):
+    irm https://raw.githubusercontent.com/DmitrofNETDev/ntfs-mcp/main/install.ps1 | iex
 
-Re-run after changing the service code to update it.
+or, from a downloaded copy:
+    powershell -ExecutionPolicy Bypass -File install.ps1
+
+What it does:
+  1. finds Python 3.9+ (installs it for you with winget if there is none);
+  2. puts ntfs-mcp in %LOCALAPPDATA%\Programs\ntfs-mcp (or uses this folder when run from a copy of the code);
+  3. offers the optional system service (one Windows admin prompt): every file on every NTFS drive, indexed in
+     seconds. Say no, or have no admin rights, and a per-user indexer is used instead: no admin, indexes the
+     files your account can open, starts when you sign in;
+  4. registers the "ntfs" MCP server with Claude Code (and Claude Desktop, if installed);
+  5. checks that everything works.
+
+Options: -Service (install the service without asking), -NoService (never ask), -NoDesktop (leave Claude Desktop
+alone), -Ref <branch or tag> (version to download), -Repo <owner/name>.
 #>
 param(
-    [string]$Python = "$env:ProgramFiles\Python315\python.exe",
-    [string]$User = "$env:USERDOMAIN\$env:USERNAME",
-    [string]$InstallDir = "$env:ProgramFiles\ntfs-mcp",
-    [string]$DataDir = "$env:ProgramData\ntfs-mcp"
+    [switch]$Service,
+    [switch]$NoService,
+    [switch]$NoDesktop,
+    [string]$Repo = 'DmitrofNETDev/ntfs-mcp',
+    [string]$Ref = 'main'
 )
 $ErrorActionPreference = 'Stop'
-$Name = 'NtfsMcpIndex'
-$src = $PSScriptRoot
+$ProgressPreference = 'SilentlyContinue'
 
-if (-not (Test-Path $Python)) { throw "Python not found at $Python (pass -Python)" }
-$sid = (New-Object System.Security.Principal.NTAccount($User)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-Write-Host "user $User ($sid)"
-
-$svc = Get-Service $Name -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -ne 'Stopped') { Stop-Service $Name -Force; (Get-Service $Name).WaitForStatus('Stopped', '00:01:30') }
-
-# code
-New-Item -ItemType Directory -Force $InstallDir | Out-Null
-Remove-Item -Recurse -Force (Join-Path $InstallDir 'ntfsindex') -ErrorAction SilentlyContinue
-Copy-Item -Recurse (Join-Path $src 'ntfsindex') $InstallDir
-Copy-Item (Join-Path $src 'ntfs_service.py') $InstallDir -Force
-Copy-Item (Join-Path $src 'mcp_server.py') $InstallDir -Force   # the hub PC agent (SYSTEM) runs this copy, never the D:\Dev one
-Get-ChildItem $InstallDir -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
-& icacls $InstallDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX" '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
-
-# data
-New-Item -ItemType Directory -Force $DataDir | Out-Null
-& icacls $DataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX" /Q | Out-Null
-$cfgPath = Join-Path $DataDir 'config.json'
-$cfg = if (Test-Path $cfgPath) { Get-Content $cfgPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
-$cfg | Add-Member -NotePropertyName allow_sid -NotePropertyValue $sid -Force
-if (-not $cfg.PSObject.Properties['volumes']) { $cfg | Add-Member -NotePropertyName volumes -NotePropertyValue 'auto' }
-[IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
-
-# service
-$bin = "`"$Python`" -I -B `"$InstallDir\ntfs_service.py`" --service"
-if ($svc) {
-    & sc.exe config $Name binPath= $bin start= delayed-auto obj= LocalSystem | Out-Null
-} else {
-    New-Service -Name $Name -BinaryPathName $bin -DisplayName 'NTFS MCP Index' -StartupType Automatic `
-        -Description 'In-memory NTFS file index (MFT + USN journal) for the ntfs MCP server.' | Out-Null
-    & sc.exe config $Name start= delayed-auto | Out-Null
+function Say([string]$m, [string]$c = 'Gray') { Write-Host $m -ForegroundColor $c }
+function Step([string]$m) { Write-Host ''; Write-Host "==> $m" -ForegroundColor Cyan }
+function Fail([string]$m) {
+    Write-Host ''
+    Write-Host "Setup stopped: $m" -ForegroundColor Red
+    # irm | iex runs inside the caller's PowerShell: throw instead of exit so the window stays open
+    throw "ntfs-mcp setup failed"
 }
-& sc.exe failure $Name reset= 86400 actions= restart/5000/restart/10000/restart/60000 | Out-Null
-& sc.exe sidtype $Name unrestricted | Out-Null
-Start-Service $Name
-Start-Sleep 3
-Get-Service $Name | Format-Table Name, Status, StartType -AutoSize
-Write-Host "log: $DataDir\service.log"
-Get-Content (Join-Path $DataDir 'service.log') -Tail 10 -ErrorAction SilentlyContinue
+
+Say 'ntfs-mcp setup' 'White'
+if ($env:OS -ne 'Windows_NT') { Fail 'ntfs-mcp runs on Windows only.' }
+
+# ---- 1. Python ------------------------------------------------------------------------------------
+function Test-Python([string]$exe, [string[]]$pre = @()) {
+    try {
+        $out = & $exe @pre -I -c "import sys; print(sys.version_info >= (3, 9), sys.executable)" 2>$null
+    } catch { return $null }
+    if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+    $parts = "$out".Trim() -split ' ', 2
+    if ($parts[0] -ne 'True') { return $null }
+    return $parts[1]
+}
+
+function Find-Python {
+    $found = @()
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        $p = Test-Python 'py' @('-3'); if ($p) { $found += $p }
+    }
+    foreach ($n in 'python', 'python3') {
+        $c = Get-Command $n -ErrorAction SilentlyContinue
+        if ($c) { $p = Test-Python $c.Source; if ($p) { $found += $p } }
+    }
+    $dirs = @()
+    $dirs += Get-ChildItem "$env:ProgramFiles\Python3*" -Directory -ErrorAction SilentlyContinue
+    $dirs += Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*" -Directory -ErrorAction SilentlyContinue
+    foreach ($d in ($dirs | Sort-Object Name -Descending)) {
+        $p = Test-Python (Join-Path $d.FullName 'python.exe'); if ($p) { $found += $p }
+    }
+    # prefer a regular install over the Microsoft Store one (its files and registry writes are sandboxed)
+    $regular = $found | Where-Object { $_ -notmatch '\\WindowsApps\\' } | Select-Object -First 1
+    if ($regular) { return $regular }
+    return ($found | Select-Object -First 1)
+}
+
+Step 'Looking for Python'
+$py = Find-Python
+if (-not $py) {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Say 'Python not found; installing Python 3.13 for your account with winget (about a minute)...'
+        & winget install --id Python.Python.3.13 -e --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Host
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        $py = Find-Python
+    }
+    if (-not $py) {
+        Fail 'Python 3.9 or newer is needed. Install it from https://www.python.org/downloads/ (tick "Add python.exe to PATH"), then run this command again.'
+    }
+}
+if ($py -match '\\WindowsApps\\') {
+    Say "Using the Microsoft Store Python ($py). If something misbehaves, install Python from python.org and rerun." 'Yellow'
+}
+Say "Python: $py"
+
+# ---- 2. code --------------------------------------------------------------------------------------
+Step 'Getting ntfs-mcp'
+$here = $PSScriptRoot
+if ($here -and (Test-Path (Join-Path $here 'ntfsindex\__init__.py'))) {
+    $dir = $here
+    Say "Using this copy: $dir"
+} else {
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\ntfs-mcp'
+    $tmp = Join-Path $env:TEMP ("ntfs-mcp-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $zip = Join-Path $tmp 'src.zip'
+        $url = "https://github.com/$Repo/archive/$Ref.zip"
+        Say "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+        Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+        $src = Get-ChildItem $tmp -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'ntfsindex\__init__.py') } | Select-Object -First 1
+        if (-not $src) { Fail "the download from $url does not contain ntfs-mcp" }
+        if (Test-Path (Join-Path $dir 'mcp_server.py')) {
+            & $py -I -B (Join-Path $dir 'mcp_server.py') --stop 2>$null | Out-Null    # let the old indexer go
+        }
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        Remove-Item -Recurse -Force (Join-Path $dir 'ntfsindex') -ErrorAction SilentlyContinue
+        Copy-Item -Recurse -Force (Join-Path $src.FullName '*') $dir
+        Say "Installed to $dir"
+    } finally {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
+}
+$server = Join-Path $dir 'mcp_server.py'
+$ver = & $py -I -B $server --version
+Say "Version: $ver"
+
+# ---- 3. optional system service -------------------------------------------------------------------
+$svc = Get-Service NtfsMcpIndex -ErrorAction SilentlyContinue
+$wantService = $false
+if ($Service) { $wantService = $true }
+elseif (-not $NoService) {
+    Step 'Optional: system service'
+    if ($svc) {
+        Say 'The NtfsMcpIndex service is installed; it will be updated to this version (one admin prompt).'
+        $wantService = $true
+    } else {
+        Say 'With the service, every file on every NTFS drive is indexed in seconds (it reads the drive index directly).'
+        Say 'Without it, ntfs-mcp still works: it indexes the files your account can open, without admin rights.'
+        $ans = Read-Host 'Install the service? Windows will ask for admin permission. [Y/n]'
+        $wantService = ($ans -eq '' -or $ans -match '^(y|yes)$')
+    }
+}
+$serviceOk = $false
+if ($wantService) {
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $q = { param($s) '"' + ($s -replace '"', '') + '"' }
+    $elevArgs = '-NoProfile -ExecutionPolicy Bypass -File ' + (& $q (Join-Path $dir 'install-service.ps1')) +
+                ' -User ' + (& $q $me) + ' -SourceDir ' + (& $q $dir) + ' -Quiet'
+    try {
+        $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $elevArgs -Wait -PassThru
+        $serviceOk = ($p.ExitCode -eq 0) -and ((Get-Service NtfsMcpIndex -ErrorAction SilentlyContinue).Status -eq 'Running')
+    } catch {
+        Say 'Admin permission was not given.' 'Yellow'
+    }
+    if ($serviceOk) { Say 'System service installed and running.' 'Green' }
+    else { Say 'The service was not installed; using the per-user indexer instead (that works too).' 'Yellow' }
+}
+
+# ---- 4. register with Claude + per-user indexer ---------------------------------------------------
+Step 'Connecting to Claude'
+$inst = @('-I', '-B', $server, '--install')
+if ($NoDesktop) { $inst += '--no-desktop' }
+& $py @inst
+if ($LASTEXITCODE -ne 0) { Fail 'registration failed (see above).' }
+
+# ---- 5. check ----------------------------------------------------------------------------------------
+Step 'Checking'
+Start-Sleep -Seconds 2
+& $py -I -B $server --doctor
+Write-Host ''
+Say 'ntfs-mcp is ready. Restart Claude Code (or start a new session), then try:' 'Green'
+Say '   "find the 10 biggest files on my PC"   or   "what changed in my Downloads folder today?"' 'White'
+Say "To remove it later: powershell -ExecutionPolicy Bypass -File `"$dir\uninstall.ps1`""

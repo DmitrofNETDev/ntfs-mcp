@@ -124,7 +124,8 @@ def do_recent(index, req):
     vols = {v.letter: v for v in index.ready()}
     out = []
     cursor = lo
-    for ts, letter, s, reason, name, p in reversed(index.events):
+    events = list(index.events)          # the journal threads append concurrently
+    for ts, letter, s, reason, name, p in reversed(events):
         if ts <= lo:
             break
         cursor = max(cursor, ts)
@@ -144,7 +145,7 @@ def do_recent(index, req):
         out.append({"time": Q.ft_iso(ts), "action": act, "path": path})
         if len(out) >= limit:
             break
-    newest = index.events[-1][0] if index.events else ft_now()
+    newest = events[-1][0] if events else ft_now()
     return {"count": len(out), "cursor": str(max(cursor, newest)), "results": out}
 
 
@@ -191,15 +192,20 @@ def do_status(engine):
     index = engine.index
     vols = []
     for key, v in sorted(index.volumes.items()):
-        vols.append({"volume": key, "backend": v.kind, "state": index.state.get(key), "entries": v.count(),
-                     "record_slots": len(v.names), "journal_usn": v.next_usn, "events_seen": v.events,
-                     "name_blob_ready": v.blob is not None, "tree_ready": v.kids is not None,
-                     "pending_blob_changes": len(v.dirty), "build_seconds": v.build_seconds,
-                     "error": v.error})
+        r = {"volume": key, "backend": v.backend, "state": index.state.get(key), "entries": v.count(),
+             "record_slots": len(v.names), "journal_usn": v.next_usn, "live_updates": v.letter not in engine.no_journal,
+             "events_seen": v.events, "name_blob_ready": v.blob is not None, "tree_ready": v.kids is not None,
+             "pending_blob_changes": len(v.dirty), "build_seconds": v.build_seconds, "error": v.error}
+        if v.note:
+            r["note"] = v.note
+        vols.append(r)
     for key, st in sorted(index.state.items()):
         if key not in index.volumes:
             vols.append({"volume": key, "state": st})
     from . import winapi as W
     return {"version": engine.version, "pid": os.getpid(), "uptime_s": round(time.time() - index.started),
             "memory_mb": round((W.working_set() or 0) / 1048576), "volumes": vols,
-            "events_buffered": len(index.events), "mode": engine.mode}
+            "events_buffered": len(index.events), "mode": engine.mode, "backend": engine.backend,
+            "scope": "all files (raw MFT read as SYSTEM)" if engine.backend == "mft" else
+                     "files this Windows account can list (no admin rights)" if engine.backend == "user" else
+                     "configured folders only"}

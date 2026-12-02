@@ -33,7 +33,9 @@ def ft_from_ns(ns):
 class VolumeIndex:
     def __init__(self, letter, kind, data, prefix=None):
         self.letter = letter.upper()
-        self.kind = kind                      # mft | enum | scan | snapshot
+        self.kind = kind                      # mft | enum | user | scan | snapshot
+        self.backend = data.get("backend") or kind
+        self.note = None
         self.prefix = prefix or (self.letter + ":\\")
         self.names = data["names"]
         self.parent = data["parent"]
@@ -288,10 +290,29 @@ class VolumeIndex:
         self.dirty.add(s)
         self.gen += 1
 
-    def apply_usn(self, recs, events):
-        """Apply journal records. Returns the slots whose size/times need a refresh."""
+    def names_needed(self, recs):
+        """File references whose names the journal left out (unprivileged reads) and the index cannot supply."""
+        need = []
+        names, parent, seq = self.names, self.parent, self.seq
+        for frn, pfrn, reason, _fa, name, _ts, _usn in recs:
+            if name or reason & (U.R_DELETE | U.R_RENAME_OLD):
+                continue
+            s = frn & MASK48
+            if s < 16:
+                continue
+            if (not reason & (U.R_CREATE | U.R_RENAME_NEW) and s < len(names) and names[s] is not None
+                    and parent[s] == pfrn & MASK48 and seq[s] in (frn >> 48, 0)):
+                continue
+            need.append(frn)
+        return list(dict.fromkeys(need))
+
+    def apply_usn(self, recs, events, resolved=None):
+        """Apply journal records. Returns the slots whose size/times need a refresh.
+
+        resolved: {frn: name} for records that came without a name (unprivileged journal reads)."""
         refresh = set()
         letter = self.letter
+        resolved = resolved or {}
         with self.lock:
             for frn, pfrn, reason, fa, name, ts, _usn in recs:
                 s = frn & MASK48
@@ -299,19 +320,27 @@ class VolumeIndex:
                 if s < 16 or p == 11:
                     continue
                 sq = frn >> 48
+                known = s < len(self.names) and self.names[s] is not None
                 if reason & U.R_DELETE:
-                    if s < len(self.names) and self.names[s] is not None and self.seq[s] in (sq, 0):
+                    if known and self.seq[s] in (sq, 0):
+                        name = name or self.names[s]
                         self.remove(s)
                     refresh.discard(s)
                 elif reason & U.R_RENAME_OLD:
                     continue
-                elif reason & 0x10000 and s < len(self.names) and self.names[s] is not None:
+                elif reason & 0x10000 and known:
                     refresh.add(s)               # new hard link: keep the primary name
                     continue
                 else:
+                    if not name:
+                        name = resolved.get(frn)
+                        if name is None:
+                            if not known or self.parent[s] != p:
+                                continue         # not visible to this user, or already gone
+                            name = self.names[s]
                     self.upsert(s, sq, p, name, fa)
                     refresh.add(s)
-                if reason & U.R_CLOSE:
+                if reason & U.R_CLOSE and name:
                     events.append((ts, letter, s, reason, name, p))
                     self.events += 1
         return refresh
@@ -341,7 +370,7 @@ class VolumeIndex:
         with self.lock:
             blob = marshal.dumps({
                 "v": SNAP_VERSION, "letter": self.letter, "prefix": self.prefix, "root": self.root,
-                "serial": self.serial, "journal_id": self.journal_id, "next_usn": self.next_usn,
+                "backend": self.backend, "serial": self.serial, "journal_id": self.journal_id, "next_usn": self.next_usn,
                 "names": self.names, "parent": self.parent.tobytes(), "seq": self.seq.tobytes(),
                 "attr": self.attr.tobytes(), "size": self.size.tobytes(), "mtime": self.mtime.tobytes(),
                 "ctime": self.ctime.tobytes()})
@@ -405,6 +434,85 @@ def scan_tree(root):
             "mtime": mtime, "ctime": ctime, "root": 0, "build_seconds": round(time.time() - t0, 2)}
 
 
+def user_scan(letter, progress=None, stop=None):
+    """Index a whole NTFS volume WITHOUT admin rights.
+
+    Walks every folder this user can list with FileIdBothDirectoryInfo, which returns each entry's file
+    reference number, so the result has the same shape as the MFT reader (columns by MFT record number) and
+    the unprivileged USN journal can keep it live. Folders the user may not list are skipped.
+    """
+    import ctypes
+    from . import winapi as W
+    t0 = time.time()
+    n = 1 << 16
+    names = [None] * n
+    parent = array("Q", bytes(8 * n))
+    seq = array("H", bytes(2 * n))
+    attr = array("I", bytes(4 * n))
+    size = array("q", [-1]) * n
+    mtime = array("q", bytes(8 * n))
+    ctime = array("q", bytes(8 * n))
+
+    def grow(s):
+        nonlocal n
+        add = max(s + 1 - n, n // 2)
+        names.extend([None] * add)
+        parent.extend(array("Q", bytes(8 * add)))
+        seq.extend(array("H", bytes(2 * add)))
+        attr.extend(array("I", bytes(4 * add)))
+        size.extend(array("q", [-1]) * add)
+        mtime.extend(array("q", bytes(8 * add)))
+        ctime.extend(array("q", bytes(8 * add)))
+        n += add
+
+    ROOT = 5
+    names[ROOT], parent[ROOT], attr[ROOT] = "", ROOT, DIR
+    buf = ctypes.create_string_buffer(256 << 10)
+    stack = [(letter + ":", ROOT)]
+    count = denied = 0
+    while stack:
+        if stop is not None and stop.is_set():
+            raise InterruptedError("stopped")
+        d, ds = stack.pop()
+        try:
+            h = W.open_dir_list("\\\\?\\" + d + "\\")
+        except OSError:
+            denied += 1
+            continue
+        try:
+            ents = W.list_dir_ids(h, buf)
+        except OSError:
+            denied += 1
+            continue
+        finally:
+            W.close(h)
+        for name, fid, fa, eof, ct, mt in ents:
+            s = fid & MASK48
+            if s < 16:
+                continue
+            if s >= n:
+                grow(s)
+            if names[s] is not None:
+                continue                         # hard link seen under another folder: first name wins
+            names[s] = name
+            parent[s] = ds
+            seq[s] = fid >> 48
+            attr[s] = fa
+            ctime[s] = ct
+            mtime[s] = mt
+            if fa & DIR:
+                if not fa & 0x400:               # do not follow junctions / mount points
+                    stack.append((d + "\\" + name, s))
+            else:
+                size[s] = eof
+        count += len(ents)
+        if progress is not None and count > 50000:
+            progress(count)
+            count = 0
+    return {"names": names, "parent": parent, "seq": seq, "attr": attr, "size": size, "mtime": mtime,
+            "ctime": ctime, "root": ROOT, "build_seconds": round(time.time() - t0, 2), "denied_folders": denied}
+
+
 class Index:
     """All volumes plus the shared recent-changes ring."""
 
@@ -419,7 +527,12 @@ class Index:
         self.state[v.prefix.upper()] = "ready"
 
     def ready(self):
-        return [v for k, v in sorted(self.volumes.items()) if self.state.get(k) == "ready"]
+        """Volumes that answer queries (a volume being rescanned keeps answering from its old index)."""
+        return [v for k, v in sorted(self.volumes.items())
+                if self.state.get(k) == "ready" or str(self.state.get(k, "")).startswith("rescanning")]
+
+    def building(self):
+        return [k for k, st in sorted(self.state.items()) if k not in self.volumes and not str(st).startswith("error")]
 
     def for_path(self, path):
         lp = os.path.normpath(path).lower()

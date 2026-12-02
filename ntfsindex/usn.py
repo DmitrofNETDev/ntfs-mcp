@@ -40,7 +40,7 @@ def parse(raw, pos=8):
     n = len(raw)
     while pos + 60 <= n:
         rl, maj = struct.unpack_from("<IH", raw, pos)
-        if rl == 0:
+        if rl < 8 or pos + rl > n:
             break
         if maj == 2:
             _rl, _maj, _mn, frn, pfrn, usn, ts, reason, _si, _sec, fa, nlen, noff = REC2.unpack_from(raw, pos)
@@ -60,6 +60,18 @@ def parse(raw, pos=8):
 def read(h, start, jid, buf):
     """Changes from `start` on, without waiting. Returns (next_usn, records)."""
     raw = W.ioctl(h, W.FSCTL_READ_USN_JOURNAL, READ_IN.pack(start, 0xFFFFFFFF, 0, 0, 0, jid), len(buf), buf)
+    if len(raw) < 8:
+        return start, []
+    return struct.unpack_from("<q", raw)[0], parse(raw, 8)
+
+
+READ_IN_V1 = struct.Struct("<qIIQQQHH4x")     # READ_USN_JOURNAL_DATA_V1, padded to 48 bytes
+
+
+def read_unprivileged(h, start, jid, buf):
+    """Same as read() for a normal user: h is a handle to any folder on the volume; names come back empty."""
+    raw = W.ioctl(h, W.FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_IN_V1.pack(start, 0xFFFFFFFF, 0, 0, 0, jid, 2, 3),
+                  len(buf), buf)
     if len(raw) < 8:
         return start, []
     return struct.unpack_from("<q", raw)[0], parse(raw, 8)

@@ -120,9 +120,14 @@ BOMS = {"utf-8": b"\xef\xbb\xbf", "utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\
 
 
 def encode(text, encoding, bom):
-    enc = {"utf-16": "utf-16-le", "utf8": "utf-8", "utf-8-sig": "utf-8"}.get(encoding.lower(), encoding.lower())
-    if encoding.lower() == "utf-8-sig":
-        bom = True
+    low = (encoding or "utf-8").lower().replace("_", "-")
+    enc = {"utf-16": "utf-16-le", "utf16": "utf-16-le", "utf8": "utf-8", "utf-8-sig": "utf-8"}.get(low, low)
+    if low in ("utf-8-sig", "utf-16", "utf16"):
+        bom = True                               # plain "utf-16" means little-endian with a BOM, as Windows writes it
+    try:
+        "".encode(enc)
+    except LookupError:
+        raise ToolError("unknown encoding %r" % encoding)
     data = text.encode(enc)
     return (BOMS.get(enc, b"") if bom else b"") + data
 
@@ -441,14 +446,25 @@ def _unique(dst):
 
 
 def _targets(sources, dest):
-    dest = P(dest)
-    into = len(sources) > 1 or os.path.isdir(dest) or dest.endswith("\\") or dest.endswith("/")
+    if isinstance(sources, str):
+        sources = [sources]
+    raw = (dest or "").strip().strip('"')
+    dest = P(dest)                               # normpath drops a trailing slash: read it from the raw text
+    into = len(sources) > 1 or os.path.isdir(dest) or raw.endswith(("\\", "/"))
     return [(P(s), os.path.join(dest, os.path.basename(P(s).rstrip("\\"))) if into else dest) for s in sources]
 
 
-def _resolve_conflict(dst, overwrite):
+def _same(a, b):
+    return _norm(a) == _norm(b)
+
+
+def _resolve_conflict(dst, overwrite, src=None):
     if not os.path.exists(dst):
         return dst
+    if src is not None and _same(src, dst):
+        return dst                               # case-only rename of the same item
+    if overwrite in (None, ""):
+        overwrite = "error"
     if overwrite == "skip":
         return None
     if overwrite == "rename":
@@ -463,6 +479,12 @@ def copy(sources, dest, overwrite="error", preserve=True, dry_run=False):
     for src, dst in _targets(sources, dest):
         if not os.path.exists(src):
             out.append({"source": src, "error": "not found"})
+            continue
+        if _same(src, dst):
+            out.append({"source": src, "error": "source and destination are the same"})
+            continue
+        if os.path.isdir(src) and _norm(dst).startswith(_norm(src) + "\\"):
+            out.append({"source": src, "error": "cannot copy a folder into itself"})
             continue
         d2 = _resolve_conflict(dst, overwrite)
         if d2 is None:
@@ -490,12 +512,24 @@ def move(sources, dest, overwrite="error", dry_run=False):
             out.append({"source": src, "error": "not found"})
             continue
         guard(src, "move")
-        d2 = _resolve_conflict(dst, overwrite)
+        if os.path.isdir(src) and _norm(dst).startswith(_norm(src) + "\\"):
+            out.append({"source": src, "error": "cannot move a folder into itself"})
+            continue
+        if src == dst:
+            out.append({"source": src, "skipped": "same path", "dest": dst})
+            continue
+        d2 = _resolve_conflict(dst, overwrite, src)
         if d2 is None:
             out.append({"source": src, "skipped": "exists", "dest": dst})
             continue
         if not dry_run:
-            if os.path.exists(d2) and overwrite == "overwrite" and _norm(d2) != _norm(src):
+            if _same(d2, src):                   # case-only rename: go through a temporary name
+                tmp = _unique(src + ".ntfsmcp-rename")
+                os.rename(src, tmp)
+                os.rename(tmp, d2)
+                out.append({"source": src, "dest": d2})
+                continue
+            if os.path.exists(d2) and overwrite == "overwrite":
                 guard(d2, "overwrite")
                 if os.path.isdir(d2) and not os.path.islink(d2):
                     shutil.rmtree(d2)
@@ -541,12 +575,17 @@ def delete(paths, permanent=False, dry_run=False):
             recycle(found)
         return {"recycled": found, "missing": missing}
     done = []
+    def onerr(fn, path, _e):
+        os.chmod(path, _stat.S_IWRITE)
+        fn(path)
     for p in found:
-        if os.path.isdir(p) and not os.path.islink(p):
-            def onerr(fn, path, _e):
-                os.chmod(path, _stat.S_IWRITE)
-                fn(path)
-            shutil.rmtree(p, onexc=onerr)
+        if os.path.isdir(p) and not os.path.islink(p) and not _is_junction(p):
+            try:
+                shutil.rmtree(p, onexc=onerr)        # Python 3.12+
+            except TypeError:
+                shutil.rmtree(p, onerror=onerr)
+        elif os.path.isdir(p):
+            os.rmdir(p)                              # a junction / folder symlink: remove the link, not the target
         else:
             try:
                 os.remove(p)
@@ -555,6 +594,14 @@ def delete(paths, permanent=False, dry_run=False):
                 os.remove(p)
         done.append(p)
     return {"deleted_permanently": done, "missing": missing}
+
+
+def _is_junction(p):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
 def make_dir(paths):
@@ -601,7 +648,14 @@ def rename(plan, overwrite="error", dry_run=True):
                 continue
             dst = d2
         if not dry_run:
-            os.replace(src, dst) if overwrite == "overwrite" else os.rename(src, dst)
+            if _same(src, dst):                  # case-only rename
+                tmp = _unique(src + ".ntfsmcp-rename")
+                os.rename(src, tmp)
+                os.rename(tmp, dst)
+            elif overwrite == "overwrite":
+                os.replace(src, dst)
+            else:
+                os.rename(src, dst)
         out.append({"source": src, "dest": dst})
     return {"dry_run": dry_run, "count": len(out), "results": out}
 
@@ -840,7 +894,7 @@ def compare(left, right, context=3, shallow=False, max_list=200):
 # ---- archives -----------------------------------------------------------------------------------
 def _safe_member(dest, name):
     target = os.path.normpath(os.path.join(dest, name))
-    if not _norm(target).startswith(_norm(dest)):
+    if _norm(target) != _norm(dest) and not _norm(target).startswith(_norm(dest) + "\\"):
         raise ToolError("unsafe path in archive: %s" % name)
     return target
 
@@ -898,7 +952,12 @@ def archive(action, archive_path, sources=None, dest=None, fmt=None, members=Non
                 ms = [m for m in t.getmembers() if not members or m.name in members]
                 for m in ms:
                     _safe_member(d, m.name)
-                t.extractall(d, members=ms, filter="data")
+                    if m.issym() or m.islnk():
+                        _safe_member(d, os.path.join(os.path.dirname(m.name), m.linkname))
+                try:
+                    t.extractall(d, members=ms, filter="data")
+                except TypeError:                    # Python without extraction filters
+                    t.extractall(d, members=ms)
                 n = len(ms)
         return {"archive": ap, "dest": d, "extracted": n}
     raise ToolError("action: create|list|extract")
@@ -944,9 +1003,13 @@ def link(action, path, target=None, arguments=None, workdir=None, description=No
     elif action == "junction":
         if not os.path.isdir(t):
             raise ToolError("junction target must be a folder")
-        r = subprocess.run(["cmd", "/c", "mklink", "/J", p, t], capture_output=True, text=True)
-        if r.returncode:
-            raise ToolError(r.stderr.strip() or r.stdout.strip())
+        try:
+            import _winapi
+            _winapi.CreateJunction(t, p)
+        except (ImportError, AttributeError):
+            r = subprocess.run(["cmd", "/c", "mklink", "/J", p, t], capture_output=True, text=True)
+            if r.returncode:
+                raise ToolError(r.stderr.strip() or r.stdout.strip())
     elif action == "shortcut":
         if not p.lower().endswith(".lnk"):
             p += ".lnk"

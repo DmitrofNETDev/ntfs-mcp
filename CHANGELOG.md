@@ -1,5 +1,10 @@
 ﻿# Changelog
 
+## Unreleased
+
+- Release workflow (`release.yml`): each version tag gets a GitHub release with its notes from this changelog,
+  then goes to PyPI once that is set up. It replaces `publish.yml`.
+
 ## 1.2.1 (2026-12-03)
 
 Fixed

@@ -45,6 +45,13 @@ as administrator and check `index_status`.
   `service.py` (indexer engine), `pipe.py` and `client.py` (named pipe and fallback chain), `tools.py` and
   `fileops.py` (MCP tools), `setup.py` (registration), `winapi.py` (ctypes).
 
+## Releasing
+
+Bump the version in `ntfsindex/__init__.py`, `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`,
+add a `## X.Y.Z (date)` section to `CHANGELOG.md`, merge to `main` and push a tag `vX.Y.Z`. The `release`
+workflow then creates the GitHub release from that changelog section and, once PyPI is set up (see the
+comment at the top of `.github/workflows/release.yml`), publishes the package.
+
 ## Code of conduct
 
 Be kind and assume good faith. Harassment is not tolerated.
